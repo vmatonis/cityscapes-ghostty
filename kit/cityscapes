@@ -1,0 +1,432 @@
+#!/usr/bin/python3
+"""Build the Cityscapes theme and shader constants from one commented INI file."""
+import argparse
+import configparser
+from datetime import date
+import fcntl
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+INI = ROOT / 'cityscapes.ini'
+THEME = ROOT / 'Cityscapes Night'
+PROGRAM = ROOT / 'cityscapes.glsl'
+TIME = ROOT / 'cityscapes-time.conf'
+SETTINGS = ROOT / 'cityscapes.ghostty'
+BEGIN = '// BEGIN generated Cityscapes settings'
+END = '// END generated Cityscapes settings'
+NOTICE = '# Generated from ~/.config/cityscapes/cityscapes.ini by cityscapes apply.\n'
+POLL_SECONDS = {'quality': 15, 'balanced': 30, 'eco': 60}
+CITY_EFFECTS = ('random', 'aurora', 'lanterns', 'searchlights', 'airship',
+                'storm', 'drones', 'fireworks', 'off')
+SPACE_EVENTS = {'satellite': 14.0, 'dogfight': 9.15, 'meteors': 4.0,
+                'comet': 7.0, 'planet': 16.0, 'ufo': 10.0}
+EVENTS = (*CITY_EFFECTS, *SPACE_EVENTS)
+
+
+def power_mode():
+    # A full MacBook on the adapter is still on AC, even when it isn't charging.
+    info = subprocess.check_output(['/usr/bin/pmset', '-g', 'batt'], text=True,
+                                   env=dict(os.environ, LC_ALL='C'))
+    source = re.search(r"^Now drawing from '(AC|Battery|UPS) Power'", info)
+    if not source:
+        raise ValueError('Could not determine the Mac power source')
+    # The AC heading can lag after unplugging. Check the same adapter flag
+    # as the sky helper before enabling continuous redraws during discharge.
+    if source[1] == 'AC' and '; discharging;' in info:
+        battery = subprocess.check_output(['/usr/sbin/ioreg', '-r', '-n', 'AppleSmartBattery',
+                                           '-d', '1', '-w', '0'], text=True)
+        if '"ExternalConnected" = No' in battery:
+            return 'eco'
+    return 'balanced' if source[1] == 'AC' else 'eco'
+
+
+def power_update():
+    # Use only the installed settings. An automatic switch must never apply a
+    # half-edited INI. Recheck power inside the lock shared by all the tabs.
+    feed = TIME.read_text()
+    current = re.search(r'^auto_mode=(balanced|eco)$', feed, re.M)
+    if not current:
+        return {}
+    mode = power_mode()
+    if current[1] == mode:
+        return {}
+
+    def update(data, pattern, value):
+        changed, count = re.subn(pattern, value, data, flags=re.M)
+        if count != 1:
+            raise ValueError('Unexpected Cityscapes settings. Run cityscapes apply.')
+        return changed
+
+    feed = update(feed, r'^auto_mode=.*$', 'auto_mode=' + mode)
+    feed = update(feed, r'^battery_seconds=\d+$', f'battery_seconds={POLL_SECONDS[mode]}')
+    return {
+        THEME: THEME.read_text(),
+        SETTINGS: update(SETTINGS.read_text(), r'^custom-shader-animation = (true|false)$',
+                         'custom-shader-animation = ' + str(mode != 'eco').lower()),
+        PROGRAM: update(PROGRAM.read_text(), r'^const bool ECO = (true|false);$',
+                        'const bool ECO = ' + str(mode == 'eco').lower() + ';'),
+        TIME: feed,
+    }
+
+
+def reload_ghostty():
+    # Address the logged-in user's GUI app only, never short-lived Ghostty CLIs.
+    domain = f'gui/{os.getuid()}'
+    listing = subprocess.check_output(['/bin/launchctl', 'print', domain], text=True)
+    pids = re.findall(r'^\s*(\d+)\s+\S+\s+application\.com\.mitchellh\.ghostty\.\d+\.\d+$',
+                      listing, re.M)
+    if not pids:
+        raise ValueError('Could not locate the running Ghostty app')
+    for pid in pids:
+        if int(pid) > 1:
+            os.kill(int(pid), signal.SIGUSR2)
+
+
+def read_settings():
+    cfg = configparser.ConfigParser(interpolation=None)
+    with INI.open(encoding='utf-8-sig') as source:
+        cfg.read_file(source)
+    if cfg.defaults():
+        raise ValueError('Use the named sections instead of [DEFAULT].')
+    profiles = {k[6:]: cfg[k] for k in cfg.sections() if k.startswith('theme.')}
+    if any(not re.fullmatch(r'[a-z0-9_-]+', name) or name == 'cityscapes' for name in profiles):
+        raise ValueError('Use a lowercase preset name other than cityscapes')
+    values = {(section, key): value.strip() for section in cfg.sections() if not section.startswith('theme.')
+              for key, value in cfg[section].items()}
+    sections = {s for s in cfg.sections() if s.startswith('theme.')}
+
+    def get(name):
+        section, key = name.split('.')
+        sections.add(section)
+        if (section, key) not in values:
+            raise ValueError(f'Missing [{section}] {key}')
+        return values.pop((section, key))
+
+    def choice(name, *choices):
+        value = get(name).lower()
+        if value not in choices:
+            raise ValueError(f'{name} must be one of {", ".join(choices)}')
+        return value
+
+    def number(name, low, high, *, percent=False, integer=False):
+        raw = get(name)
+        scaled = percent and raw.endswith('%')
+        try:
+            value = float(raw[:-1] if scaled else raw)
+        except ValueError:
+            value = math.nan
+        if scaled:
+            value /= 100
+        if not low <= value <= high or (integer and not value.is_integer()):
+            bounds = f'{low*100:g}% to {high*100:g}%' if percent else f'{low} to {high}'
+            kind = 'an integer' if integer else 'a number'
+            raise ValueError(f'{name} must be {kind} from {bounds}, got {raw!r}')
+        return int(value) if integer else value
+
+    def fraction(name, high=1, low=0):
+        return number(name, low, high, percent=True)
+
+    active = choice('theme.active', 'cityscapes', *profiles)
+    color_keys = set()
+
+    def valid_color(name, value):
+        if not re.fullmatch(r'#[0-9a-fA-F]{6}', value):
+            raise ValueError(f'{name} needs a #RRGGBB color, got {value!r}')
+        return value.lower()
+
+    def color(name):
+        color_keys.add(name)
+        base = valid_color(name, get(name))
+        return profiles.get(active, {}).get(name, base).lower()
+
+    def clock_time(s):
+        if s == '24:00':
+            return 86400
+        if not re.fullmatch(r'(?:[01]?\d|2[0-3]):[0-5]\d', s):
+            raise ValueError('time.force_time accepts auto, HH:MM or two times such as 12:00 24:00')
+        h, m = map(int, s.split(':'))
+        return (h * 60 + m) * 60
+
+    mode = choice('performance.mode', 'auto', 'quality', 'balanced', 'eco')
+    automatic = mode == 'auto'
+    if automatic:
+        mode = power_mode()
+    raw = get('time.force_time').lower()
+    times = [] if raw == 'auto' else [clock_time(s) for s in raw.split()]
+    if len(times) > 2 or (not times and raw != 'auto'):
+        raise ValueError('time.force_time needs auto, one time or two times')
+    if len(times) == 2:
+        if times[1] <= times[0]:
+            times[1] += 86400
+        if times[1] <= times[0]:
+            raise ValueError('Use 00:00 24:00 to preview a full day')
+    raw = get('time.force_date').lower()
+    try:
+        day = None if raw == 'auto' else date.fromisoformat(raw)
+        if day and not 1900 <= day.year <= 2100:
+            raise ValueError
+    except ValueError:
+        raise ValueError('time.force_date needs auto or a valid YYYY-MM-DD from 1900 to 2100')
+    zone = get('time.timezone')
+    if (not re.fullmatch(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*', zone)
+            or not (Path('/usr/share/zoneinfo') / zone).is_file()):
+        raise ValueError(f'Unknown time zone {zone!r}')
+    sky_time = dict(times=times, date=[day.year, day.month, day.day] if day else None,
+                    timezone=zone, latitude=number('time.latitude', -90, 90),
+                    longitude=number('time.longitude', -180, 180),
+                    duration=number('time.preview_seconds', 5, 86400),
+                    real_clock=choice('time.clock_source', 'sky', 'real') == 'real')
+
+    terminal = {
+        'custom-shader-animation': 'false' if mode == 'eco' else 'true',
+        'faint-opacity': fraction('text.faint_opacity'),
+        'minimum-contrast': number('text.minimum_contrast', 1, 21),
+        'background-opacity': fraction('window.opacity'),
+        'background-blur': choice('window.blur', 'true', 'false', 'macos-glass-regular', 'macos-glass-clear'),
+        'unfocused-split-opacity': fraction('window.unfocused_split_opacity', low=0.15),
+    }
+    native = (NOTICE + 'config-file = Cityscapes Night\n'
+              'custom-shader =\ncustom-shader = cityscapes.glsl\n')
+    native += ''.join(f'{k} = {v}\n' for k, v in terminal.items())
+    names = [('background','background'), ('foreground','foreground'), ('cursor-color','cursor'),
+             ('cursor-text','cursor_text'), ('selection-background','selection'),
+             ('selection-foreground','selection_text')]
+    theme = NOTICE + ''.join(f'{k} = {color("palette."+v)}\n' for k, v in names)
+    ansi = 'black red green yellow blue magenta cyan white'.split()
+    for i, name in enumerate(ansi + ['bright_' + n for n in ansi]):
+        theme += f'palette = {i}={color("palette."+name)}\n'
+
+    effect = choice('city.effect', *CITY_EFFECTS)
+    orbit = choice('space.effect', 'random', 'off', *SPACE_EVENTS)
+    floats = {
+        'TEXT_SHADOW': fraction('text.shadow'),
+        'TEXT_RADIUS': number('text.radius', 0.5, 3),
+        'TEXT_GLOW': fraction('text.glow'),
+        'SKY_OPACITY': fraction('sky.opacity'),
+        'STAR_LIGHT': fraction('sky.star_brightness'),
+        'STAR_DENSITY': fraction('sky.star_density'),
+        'HORIZON_GLOW': fraction('sky.horizon_glow'),
+        'SUNSET_WARMTH': fraction('sky.sunset_warmth'),
+        'BODY_GLOW': fraction('sky.celestial_glow'),
+        'DISPLAY_LIGHT': fraction('display.brightness'),
+        'CITY_LIGHT': fraction('city.brightness'),
+        'SKY_REACH': fraction('city.sky_reach', low=0.5),
+        'WINDOW_LIGHT': fraction('city.window_lights'),
+        'CITY_SECONDS': number('city.effect_seconds', 5, 300),
+        'EFFECT_LIGHT': fraction('city.effect_brightness'),
+        'WATER_HEIGHT': 14 * fraction('water.height', 2, 0.5),
+        'TEXT_REFLECTION': fraction('water.text_reflection'),
+        'WAVE_STRENGTH': fraction('water.waves', 2),
+        'REFLECTIONS': fraction('water.reflections', 2),
+        'WAVE_SPEED': number('water.speed', 0, 4),
+        'INTRO_LIGHT': fraction('fireworks.opening_brightness'),
+        'AMBIENT_LIGHT': fraction('fireworks.ambient_brightness'),
+        'INTERVAL': number('fireworks.interval', 2, 3600),
+        'STAGGER': number('fireworks.stagger', 0, 5),
+        'ASCENT': number('fireworks.ascent', 0.05, 10),
+        'BLOOM': number('fireworks.bloom', 0.05, 10),
+        'GRID': number('fireworks.grid', 40, 600, integer=True),
+        'SPOKES': number('fireworks.spokes', 4, 80, integer=True),
+        'ORBIT_INTERVAL': number('space.cycle_seconds', 10, 3600),
+        'FPS': number('animation.pixel_fps', 1, 60),
+    }
+    if floats['SPOKES'] % 2:
+        raise ValueError('fireworks.spokes must be even')
+    if floats['INTERVAL'] + 1e-9 < 2 + floats['ASCENT'] + floats['BLOOM']:
+        raise ValueError('fireworks.interval must be at least 2 + ascent + bloom to avoid cutting off bursts')
+    flags = {
+        'ECO': str(mode == 'eco').lower(),
+        'FAST_SHADOW': str(mode != 'quality').lower(),
+        'CHICAGO': str(choice('city.skyline', 'classic', 'chicago') == 'chicago').lower(),
+        'REAL_WATER': str(choice('water.style', 'pixel', 'realistic') == 'realistic').lower(),
+        'CLOCK_24': str(choice('time.clock_format', '12h', '24h') == '24h').lower(),
+    }
+    for key in ('sky.show_sun', 'sky.show_moon', 'sky.show_directions',
+                'display.show_clock', 'display.show_battery', 'display.show_battery_details',
+                'display.show_almanac',
+                'space.satellites', 'space.dogfights', 'space.meteors',
+                'space.comets', 'space.planets', 'space.saucers'):
+        flags[key.split('.')[1].upper()] = choice(key, 'true', 'false')
+    if automatic:
+        sky_time['auto_mode'] = mode
+    sky_time['battery_seconds'] = POLL_SECONDS[mode]
+    sky_time['battery'] = flags['SHOW_BATTERY'] == 'true'
+    sky_time['almanac'] = int(flags['SHOW_ALMANAC'] == 'true')
+    colors = {'SHADOW_COLOR':'text.shadow_color', 'GLOW_COLOR':'text.glow_color',
+              'ZENITH':'sky.zenith_color', 'LOW_SKY':'sky.lower_sky_color',
+              'HORIZON_COLOR':'sky.horizon_color', 'SUN_TINT':'sky.sun_color',
+              'MOON_TINT':'sky.moon_color', 'CLOCK_TINT':'display.clock_color',
+              'BATTERY_TINT':'display.battery_color', 'CHARGE_TINT':'display.charging_color',
+              'BUILDING_TINT':'city.building_color', 'COOL_LAMP':'city.window_cool',
+              'WARM_LAMP':'city.window_warm', 'WATER_TINT':'water.base_color'}
+    for name in ['pink','mint','lavender','gold','blue']:
+        colors['SPARK_'+name.upper()] = 'fireworks.'+name
+    # Fixed-point literals keep user input out of shader syntax.
+    constants = [BEGIN, '// Edit ~/.config/cityscapes/cityscapes.ini and run cityscapes apply.',
+                 'const bool LIVE_DATA = true;']
+    for index, name in enumerate(CITY_EFFECTS):
+        constants.append(f'const int CITY_{name.upper()} = {index};')
+    constants.append(f'const int CITY_EFFECT = CITY_{effect.upper()};')
+    for name, duration in SPACE_EVENTS.items():
+        constants.append(f'const int SPACE_{name.upper()} = {EVENTS.index(name)};')
+        constants.append(f'const float {name.upper()}_SECONDS = {duration};')
+    constants.append(f'const int SPACE_EFFECT = {-1 if orbit == "off" else EVENTS.index(orbit)};')
+    for key, value in floats.items():
+        digits = f'{value:.8f}'.rstrip('0')
+        constants.append(f'const float {key} = {digits + "0" if digits.endswith(".") else digits};')
+    for key, value in flags.items():
+        constants.append(f'const bool {key} = {value};')
+    resolved = {key: color(name) for key, name in colors.items()}
+    for preset, options in profiles.items():
+        for key, value in options.items():
+            if key not in color_keys:
+                raise ValueError(f'[theme.{preset}] {key} is not a color setting')
+            valid_color(f'[theme.{preset}] {key}', value)
+    for key, rgb in resolved.items():
+        channels = ', '.join(f'{int(rgb[i:i+2],16)/255:.7f}' for i in (1,3,5))
+        constants.append(f'const vec3 {key} = vec3({channels});')
+    if values:
+        section, key = next(iter(values))
+        raise ValueError(f'Unknown setting [{section}] {key}')
+    if set(cfg.sections()) - sections:
+        raise ValueError('Unexpected section ' + str(sorted(set(cfg.sections()) - sections)))
+    shader = PROGRAM.read_text()
+    if shader.count(BEGIN) != 1 or shader.count(END) != 1 or shader.index(BEGIN) > shader.index(END):
+        raise ValueError(f'Missing or malformed settings block in {PROGRAM}')
+    shader = shader[:shader.index(BEGIN)] + '\n'.join(constants) + '\n' + shader[shader.index(END):]
+    # Plain scalar fields keep per-tab readers small. The two lists use spaces.
+    sky_time['date'] = ' '.join(map(str, sky_time['date'] or []))
+    sky_time['times'] = ' '.join(map(str, times))
+    for key in ('battery','real_clock'):
+        sky_time[key] = int(sky_time[key])
+    feed = NOTICE + ''.join(f'{k}={v}\n' for k,v in sky_time.items())
+    return {THEME: theme, SETTINGS: native, PROGRAM: shader, TIME: feed}
+
+
+def replace(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(data)
+            out.close()
+            temp.chmod((path.stat().st_mode & 0o777) if path.exists() else 0o644)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def build(check, *, power=False):
+    # Serialize rebuilds, and keep all four previous files on a validation error.
+    with Path(__file__).open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        files = power_update() if power else read_settings()
+        if not files:
+            return
+        cli = shutil.which('ghostty') or '/Applications/Ghostty.app/Contents/MacOS/ghostty'
+        with tempfile.TemporaryDirectory() as tmp:
+            test = Path(tmp) / 'test.ghostty'
+            for path, data in files.items():
+                (test.parent / path.name).write_text(data)
+            test.write_text(files[SETTINGS])
+            subprocess.run([cli, '+validate-config', '--config-file=' + str(test)], check=True)
+        old = {path: path.read_bytes() if path.exists() else None for path in files}
+        changes = {p: v.encode() for p, v in files.items() if v.encode() != old[p]}
+        if check:
+            print('Valid.' + (' Changes ready to apply.' if changes else ' Already applied.'))
+            return
+        installed = []
+        try:
+            for path, data in changes.items():
+                replace(path, data)
+                installed.append(path)
+            subprocess.run([cli, '+validate-config', '--config-file=' + str(SETTINGS)], check=True)
+            if power:
+                reload_ghostty()
+        except BaseException:
+            for path in reversed(installed):
+                if old[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    replace(path, old[path])
+            raise
+    if power:
+        return
+    print('Applied.' if changes else 'Already applied.', 'Reload Ghostty with Cmd+Shift+,')
+    if TIME in changes:
+        print('Time updates within 15 seconds in tabs running the new helper.')
+    if SETTINGS in changes and old[SETTINGS]:
+        glass = lambda lines: [s for s in lines.splitlines() if s.startswith(b'background-')]
+        if glass(old[SETTINGS]) != glass(changes[SETTINGS]):
+            print('Restart Ghostty for window opacity or blur changes.')
+
+
+def trigger_event(name):
+    earth = CITY_EFFECTS[1:-1]
+    choices = {'random': (*earth, *SPACE_EVENTS), 'earth': earth, 'city': earth,
+               'space': tuple(SPACE_EVENTS)}
+    if name in choices:
+        name = random.choice(choices[name])
+    if (not sys.stdout.isatty() or os.environ.get('TERM_PROGRAM') != 'ghostty'
+            or any(os.getenv(k) for k in ('SSH_CONNECTION', 'TMUX', 'STY'))):
+        raise ValueError('Run cityscapes event in a local Ghostty tab outside tmux or screen.')
+
+    # Follow the installed shader even while the user is editing the INI.
+    values = dict(re.findall(r'^const float (\w+) = ([\d.]+);', PROGRAM.read_text(), re.M))
+    seconds = min(15.0, float(values['CITY_SECONDS']))
+    if name == 'fireworks':
+        seconds = 2*float(values['STAGGER']) + float(values['ASCENT']) + float(values['BLOOM'])
+    elif name in SPACE_EVENTS:
+        seconds = SPACE_EVENTS[name]
+    # Only the newest cue in this terminal owns its four reserved colors.
+    cache = Path.home()/'.cache/cityscapes'
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = cache/f'cityscapes-event-{os.fstat(1).st_rdev}'
+    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as token:
+        inode = os.fstat(token.fileno()).st_ino
+    os.replace(token.name, marker)
+    try:
+        subprocess.Popen(['/usr/bin/perl', str(ROOT/'cityscapes-sky.pl'), '--event',
+                          str(EVENTS.index(name)), str(seconds), values['FPS'], str(inode)],
+                         start_new_session=True, stdin=subprocess.DEVNULL)
+    except OSError:
+        marker.unlink(missing_ok=True)
+        raise
+    print(f'Cityscapes · {name}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=f'Edit {INI} and reload with Cmd+Shift+,')
+    parser.add_argument('action', nargs='?', choices=['edit', 'check', 'apply', 'power', 'event', 'uninstall'], default='apply',
+                        help='edit settings, validate, apply (default), sync power, play one event, or uninstall')
+    parser.add_argument('name', nargs='?', choices=['random', 'earth', 'city', 'space',
+                        *CITY_EFFECTS[1:-1], *SPACE_EVENTS], help='one local event, default random')
+    args = parser.parse_args()
+    if args.action == 'event':
+        trigger_event(args.name or 'random')
+        return
+    if args.name:
+        parser.error('An event name is only valid after cityscapes event.')
+    if args.action == 'uninstall':
+        subprocess.run([sys.executable, str(ROOT / 'setup.py'), '--uninstall'], check=True)
+        return
+    if args.action == 'edit':
+        editor = os.getenv('VISUAL') or os.getenv('EDITOR') or '/usr/bin/nano'
+        subprocess.run(shlex.split(editor) + [str(INI)], check=True)
+    build(args.action == 'check', power=args.action == 'power')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, configparser.Error, subprocess.CalledProcessError) as error:
+        sys.exit(f'Cityscapes settings were not applied. {error}')

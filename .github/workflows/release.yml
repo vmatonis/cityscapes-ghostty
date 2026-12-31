@@ -1,0 +1,60 @@
+name: Release Cityscapes
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version tag to create on main
+        required: true
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cityscapes-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.version || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and package the selected version
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -v
+          python3 tools/package.py "$TAG"
+          cd dist
+          sha256sum --check SHA256SUMS
+          unzip -t "cityscapes-ghostty-$TAG.zip"
+      - name: Tag the tested commit on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+      - name: Publish the three release files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" --verify-tag --title "Cityscapes for Ghostty $TAG" \
+            --notes-file CHANGELOG.md "dist/cityscapes-ghostty-$TAG.zip" dist/cityscapes.glsl dist/SHA256SUMS
+      - name: Verify anonymous downloads against this build
+        run: |
+          set -euo pipefail
+          mkdir downloaded
+          cd downloaded
+          for file in "cityscapes-ghostty-$TAG.zip" cityscapes.glsl SHA256SUMS; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$file" -o "$file"
+            cmp "$file" "../dist/$file"
+          done
+          sha256sum --check SHA256SUMS
+          unzip -q "cityscapes-ghostty-$TAG.zip"
+          test -x "cityscapes-ghostty-$TAG/install.sh"
+          cmp cityscapes.glsl "cityscapes-ghostty-$TAG/cityscapes.glsl"
