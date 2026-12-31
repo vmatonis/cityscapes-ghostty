@@ -1479,6 +1479,50 @@ vec3 cityEvent(vec3 scene, vec2 coord, vec2 town, float width, float scale,
     return reflection ? mix(scene,result,mirror*(0.52+0.48*wave)) : result;
 }
 
+// A failed command gets a separate pair of palette slots. A red rocket
+// blooms into a circled X without replacing a manually requested effect.
+vec3 failureFirework(vec3 scene, vec2 coord) {
+    if (!LIVE_DATA) return scene;
+    int marker = readValue(iPalette[79],ivec3(91,211,171)) - 480;
+    if (marker < 0 || marker > 31) return scene;
+    int tick = readValue(iPalette[78],ivec3(91,211,131));
+    if (tick < 0 || tick >= 220) return scene;
+
+    float t = float(tick)*0.01;
+    float seed = float(marker);
+    float block = max(1.0,round(min(iResolution.x,iResolution.y)/260.0));
+    vec2 size = iResolution.xy/block;
+    float radius = min(size.x,size.y)*0.12;
+    vec2 center = vec2(size.x*(0.41+0.18*noise1D(seed)),size.y*0.425);
+    vec2 p = floor(coord/block) - floor(center);
+    vec3 red = vec3(1.0,0.035,0.065);
+    if (t < 0.40) {
+        float u = 1.0-t/0.40;
+        float dy = p.y-round(size.y*0.45*u*(0.4+0.6*u));
+        float dx = p.x-round(0.09*p.y);
+        if (abs(dx)>1.0 || dy < -1.0 || dy>14.0) return scene;
+        float spark = dy <= 1.0 ? glint(vec2(dx,dy),0.9)
+                                 : (dx==0.0 ? (1.0-dy/15.0) : 0.0);
+        return mix(scene,dy<=1.0 ? CREAM : red,spark);
+    }
+    float age = (t-0.40)/1.80;
+    p.y -= round(radius*0.45*age*age);
+    float d = length(p);
+    if (d > 1.65*radius+3.0) return scene;
+    float r = radius*(1.0-exp2(-17.0*age));
+    float edge = abs(d-r);
+    float crossDist = max(abs(abs(p.x)-abs(p.y))*0.7071,d-0.72*r);
+    float line = min(edge,crossDist);
+    float spark = hash2(p+seed+floor(14.0*age));
+    float core = 1.0-smoothstep(0.55,1.65,line);
+    float glow = exp2(-0.85*line);
+    float fading = 1.0-smoothstep(0.52,1.0,age+0.14*spark);
+    vec3 color = mix(red,vec3(1.0,0.49,0.27),0.43*step(0.82,spark));
+    vec3 result = scene + fading*(color*core+red*0.52*glow);
+    vec4 embers = ring(p,age,radius*1.35,36.0,seed+3.0,red);
+    return result + embers.rgb*0.72;
+}
+
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec4 src = texture(iChannel0, fragCoord / iResolution.xy);
     fragColor = src;
@@ -1519,6 +1563,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         scene = cityEvent(scene,fragCoord,town,width,scale,bend,t,cue,cueAge,cueSeed);
     if (iFocus>0 && height>0.5 && iResolution.y>80.0 && (!ECO || cue>=SPACE_SATELLITE))
         scene = spaceEvent(scene,fragCoord,iTime,cue,cueAge,cueSeed);
+    scene = failureFirework(scene,fragCoord);
     if (isSky) scene = almanac(scene,fragCoord);
     if (town.y<0.0 && TEXT_REFLECTION>0.0)
         scene = reflectedText(scene,fragCoord,scale,t,bend);

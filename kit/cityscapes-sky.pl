@@ -302,11 +302,25 @@ sub palette_packet {
 
 # A one-shot cue writes only to the invoking tty. A newer command replaces
 # its marker, so a previous effect cannot clear the next one on exit.
-if (@ARGV && $ARGV[0] eq '--event') {
-    my (undef,$id,$seconds,$fps,$inode) = @ARGV;
-    exit unless -t STDOUT && $id>=1 && $id<=14 && $fps>=1 && $fps<=60
+if (@ARGV && ($ARGV[0] eq '--event' || $ARGV[0] eq '--failure')) {
+    my ($type,$id,$seconds,$fps,$inode) = @ARGV;
+    my $failure = $type eq '--failure';
+    exit unless -t STDOUT;
+    my $cache = "$ENV{HOME}/.cache/cityscapes";
+    my $kind = $failure ? 'failure' : 'event';
+    my $marker = "$cache/cityscapes-$kind-".(stat(STDOUT))[6];
+    if ($failure) {
+        require File::Path;
+        require File::Temp;
+        File::Path::make_path($cache, {mode => 0700});
+        my ($fh, $path) = File::Temp::tempfile(DIR => $cache);
+        $inode = (stat($fh))[1];
+        close $fh;
+        rename($path, $marker) or do { unlink $path; exit };
+        ($id,$seconds,$fps) = (1,2.20,20);
+    }
+    exit unless $id>=1 && $id<=14 && $fps>=1 && $fps<=60
         && $seconds>0 && $seconds<=30;
-    my $marker = "$ENV{HOME}/.cache/cityscapes/cityscapes-event-".(stat(STDOUT))[6];
     my $owner = sub { ((stat($marker))[1] // 0) == $inode };
     my $seed = int(rand(512));
     my $start = clock_gettime(CLOCK_MONOTONIC);
@@ -314,13 +328,14 @@ if (@ARGV && $ARGV[0] eq '--event') {
         my $elapsed = clock_gettime(CLOCK_MONOTONIC)-$start;
         last if $elapsed >= $seconds;
         my $tick = int($elapsed*100);
-        my $seq = palette_packet([72,73,74,77],[432+$id,$seed,$tick&511,448+($tick>>9)]);
+        my $seq = $failure ? palette_packet([78,79],[$tick,480+($seed&31)])
+                           : palette_packet([72,73,74,77],[432+$id,$seed,$tick&511,448+($tick>>9)]);
         last unless (syswrite(STDOUT,$seq) // 0) == length($seq);
         my $wait = $start + (1+int($elapsed*$fps))/$fps - clock_gettime(CLOCK_MONOTONIC);
         sleep($wait) if $wait>0;
     }
     if ($owner->()) {
-        syswrite(STDOUT, "\e]104;72;73;74;77\e\\");
+        syswrite(STDOUT, $failure ? "\e]104;78;79\e\\" : "\e]104;72;73;74;77\e\\");
         unlink($marker);
     }
     exit;

@@ -11,6 +11,14 @@ Watch the lights come on along Lake Michigan. The Ferris wheel turns, searchligh
 | [macOS kit](#macos-kit) · Ghostty and zsh | Yes | Yes | Yes |
 | [Standalone shader](#standalone-shader) · one GLSL file | Yes | — | — |
 
+### A firework for failed commands
+
+![A failed command launches a red firework that opens into a circled X above Chicago](docs/images/failure.gif)
+
+In the **macOS kit**, a command that returns a nonzero exit status launches a red circled X when the next prompt appears. Try `false`, then `echo $?`. The exit status stays intact. Successful commands and blank prompts stay quiet.
+
+The hook follows the final status of each interactive zsh command line, including your shell's pipeline rules. It works in Eco and leaves manual events alone. A second failure restarts the burst. To disable it, set `failure_firework = false` under `[fireworks]` and run `cityscapes apply`. The standalone shader has no access to shell exit codes.
+
 ## Gallery
 
 | Noon | Sunset | Midnight |

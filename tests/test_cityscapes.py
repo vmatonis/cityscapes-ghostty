@@ -170,6 +170,53 @@ class Installation(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'# user settings\n# later\n')
         self.assertFalse(self.kit.exists())
 
+    def test_failure_hook_in_interactive_zsh(self):
+        import pty
+        import select
+        import time
+
+        self.call(self.setup)
+        # The real clock helper is unnecessary for PTY assertions. Suppress it
+        # while still exercising interactive startup, both hooks and Perl.
+        pid, master = pty.fork()
+        if pid == 0:
+            os.execve('/bin/zsh', ['zsh', '-f', '-i'],
+                      dict(self.env, TERM_PROGRAM='ghostty', TERM='dumb', PS1='ready> '))
+
+        def collect(seconds):
+            end = time.monotonic() + seconds
+            data = b''
+            while select.select([master], [], [], max(0, end - time.monotonic()))[0]:
+                data += os.read(master, 8192)
+                if time.monotonic() >= end:
+                    break
+            return data
+
+        def enter(command, seconds=0.35):
+            os.write(master, command + b'\n')
+            return collect(seconds)
+
+        cue = b'\x1b]4;78;'
+        clear = b'\x1b]104;78;79'
+        try:
+            collect(0.35)
+            self.assertNotIn(cue, enter(b'export CITYSCAPES_SKY_TTY=$TTY; source ~/.zshrc; source ~/.zshrc'))
+            self.assertNotIn(cue, enter(b'true'))
+            failed = enter(b'(exit 42)', 2.65)
+            self.assertIn(cue, failed)
+            self.assertEqual(failed.count(clear), 1)
+            self.assertNotIn(cue, enter(b''))
+            self.assertIn(cue, enter(b'false'))
+            self.assertIn(b'status=1', enter(b'print status=$?'))
+            self.assertIn(cue, enter(b'false'))
+            collect(2.25)
+            feed = self.kit / 'cityscapes-time.conf'
+            feed.write_text(feed.read_text().replace('failure_firework=1', 'failure_firework=0'))
+            self.assertNotIn(cue, enter(b'false'))
+        finally:
+            os.close(master)
+            os.waitpid(pid, 0)
+
     def test_bad_config_rolls_back(self):
         self.ghost.parent.mkdir(parents=True)
         self.ghost.write_bytes(b'unknown-setting = invalid\n')

@@ -96,6 +96,9 @@ def read_settings():
     cfg = configparser.ConfigParser(interpolation=None)
     with INI.open(encoding='utf-8-sig') as source:
         cfg.read_file(source)
+    # Keep existing user INIs valid when upgrading the kit.
+    if cfg.has_section('fireworks'):
+        cfg['fireworks'].setdefault('failure_firework', 'true')
     if cfg.defaults():
         raise ValueError('Use the named sections instead of [DEFAULT].')
     profiles = {k[6:]: cfg[k] for k in cfg.sections() if k.startswith('theme.')}
@@ -259,6 +262,7 @@ def read_settings():
         flags[key.split('.')[1].upper()] = choice(key, 'true', 'false')
     if automatic:
         sky_time['auto_mode'] = mode
+    sky_time['failure_firework'] = int(choice('fireworks.failure_firework', 'true', 'false') == 'true')
     sky_time['battery_seconds'] = POLL_SECONDS[mode]
     sky_time['battery'] = flags['SHOW_BATTERY'] == 'true'
     sky_time['almanac'] = int(flags['SHOW_ALMANAC'] == 'true')
